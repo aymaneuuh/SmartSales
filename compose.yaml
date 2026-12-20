@@ -1,0 +1,276 @@
+name: smartsales
+
+services:
+  kafka:
+    image: apache/kafka:3.9.1
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_NUM_PARTITIONS: 1
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:29092", "--list"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  connect:
+    image: apache/kafka:3.9.1
+    entrypoint: ["/opt/kafka/bin/connect-standalone.sh"]
+    command: ["/project/worker.properties", "/project/retail-source.properties"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./kafka:/project:ro
+      - ./data:/data
+
+  spark:
+    image: apache/spark:3.5.10-scala2.12-java17-python3-ubuntu
+    profiles: ["bronze"]
+    entrypoint:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - 1g
+      - --packages
+      - io.delta:delta-spark_2.12:3.3.2,org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.10
+      - --conf
+      - spark.jars.ivy=/data/.spark-ivy
+      - --conf
+      - spark.jars.repositories=https://repo.maven.apache.org/maven2
+      - --conf
+      - spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension
+      - --conf
+      - spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog
+      - --conf
+      - spark.sql.shuffle.partitions=4
+      - --conf
+      - spark.databricks.delta.snapshotPartitions=2
+      - /project/bronze.py
+    command: ["load"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    volumes:
+      - ./spark:/project:ro
+      - ./data:/data
+
+  silver:
+    build:
+      context: ./spark
+      dockerfile: Silver.Dockerfile
+    profiles: ["silver"]
+    entrypoint:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - 1g
+      - --packages
+      - io.delta:delta-spark_2.12:3.3.2
+      - --conf
+      - spark.jars.ivy=/data/.spark-ivy
+      - --conf
+      - spark.jars.repositories=https://repo.maven.apache.org/maven2
+      - --conf
+      - spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension
+      - --conf
+      - spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog
+      - --conf
+      - spark.sql.shuffle.partitions=4
+      - --conf
+      - spark.databricks.delta.snapshotPartitions=2
+      - /project/silver.py
+    volumes:
+      - ./spark:/project:ro
+      - ./data:/data
+
+  gold: &gold-job
+    image: apache/spark:3.5.10-scala2.12-java17-python3-ubuntu
+    profiles: ["gold"]
+    entrypoint:
+      - /opt/spark/bin/spark-submit
+      - --master
+      - local[2]
+      - --driver-memory
+      - 1g
+      - --conf
+      - spark.jars.ivy=/data/.spark-ivy
+      - --conf
+      - spark.jars.repositories=https://repo.maven.apache.org/maven2
+      - --conf
+      - spark.sql.extensions=io.delta.sql.DeltaSparkSessionExtension
+      - --conf
+      - spark.sql.catalog.spark_catalog=org.apache.spark.sql.delta.catalog.DeltaCatalog
+      - --conf
+      - spark.sql.shuffle.partitions=4
+      - --conf
+      - spark.databricks.delta.snapshotPartitions=2
+    command: ["--packages", "io.delta:delta-spark_2.12:3.3.2", "/project/gold.py"]
+    volumes:
+      - ./spark:/project:ro
+      - ./data:/data
+
+  ml:
+    <<: *gold-job
+    image: smartsales-ml:local
+    build:
+      context: ./spark
+      dockerfile: ML.Dockerfile
+    profiles: ["ml"]
+    command: ["--packages", "io.delta:delta-spark_2.12:3.3.2", "/project/demand_ml.py"]
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v3.5.1
+    profiles: ["mlflow"]
+    entrypoint: ["mlflow"]
+    command:
+      - server
+      - --host
+      - 0.0.0.0
+      - --port
+      - "5000"
+      - --workers
+      - "1"
+      - --backend-store-uri
+      - sqlite:////tracking/mlflow.db
+      - --serve-artifacts
+      - --artifacts-destination
+      - /tracking/artifacts
+      - --allowed-hosts
+      - mlflow:5000,localhost:5001,127.0.0.1:5001,127.0.0.1:5000
+    ports:
+      - "127.0.0.1:5001:5000"
+    volumes:
+      - mlflow-data:/tracking
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  bi-postgres:
+    image: postgres:16-alpine
+    profiles: ["bi", "airflow"]
+    environment:
+      POSTGRES_DB: smartsales
+      POSTGRES_USER: smartsales
+      POSTGRES_PASSWORD: ${SMARTSALES_BI_DB_PASSWORD:-}
+      SMARTSALES_BI_READER_PASSWORD: ${SMARTSALES_BI_READER_PASSWORD:-}
+    volumes:
+      - bi-data:/var/lib/postgresql/data
+      - ./bi/init.sql:/docker-entrypoint-initdb.d/10-smartsales.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "smartsales", "-d", "smartsales"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  bi-publish:
+    <<: *gold-job
+    profiles: ["bi"]
+    command: ["--packages", "io.delta:delta-spark_2.12:3.3.2,org.postgresql:postgresql:42.7.8", "/project/publish_bi.py"]
+    environment:
+      SMARTSALES_BI_DB_PASSWORD: ${SMARTSALES_BI_DB_PASSWORD:-}
+    depends_on:
+      bi-postgres:
+        condition: service_healthy
+
+  superset-init: &superset-service
+    image: smartsales-superset:local
+    build:
+      context: ./bi
+    profiles: ["bi"]
+    environment:
+      SUPERSET_CONFIG_PATH: /project/superset_config.py
+      SUPERSET_SECRET_KEY: ${SMARTSALES_BI_SECRET_KEY:-}
+      SMARTSALES_BI_DB_PASSWORD: ${SMARTSALES_BI_DB_PASSWORD:-}
+      SMARTSALES_BI_READER_PASSWORD: ${SMARTSALES_BI_READER_PASSWORD:-}
+      SMARTSALES_BI_ADMIN_PASSWORD: ${SMARTSALES_BI_ADMIN_PASSWORD:-}
+    volumes:
+      - ./bi:/project:ro
+    depends_on:
+      bi-postgres:
+        condition: service_healthy
+      bi-publish:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        /app/.venv/bin/superset db upgrade
+        /app/.venv/bin/superset init
+        /app/.venv/bin/python /project/setup_superset.py
+
+  superset:
+    <<: *superset-service
+    depends_on:
+      superset-init:
+        condition: service_completed_successfully
+    command: ["exec /app/.venv/bin/gunicorn --bind 0.0.0.0:8088 --workers 2 --timeout 120 'superset.app:create_app()'"]
+    ports:
+      - "127.0.0.1:8088:8088"
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  airflow:
+    image: smartsales-airflow:local
+    build:
+      context: ./airflow
+    profiles: ["airflow"]
+    user: "185:0"
+    command: ["standalone"]
+    environment:
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/smartsales/dags
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__PARALLELISM: "1"
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+      SMARTSALES_BI_DB_PASSWORD: ${SMARTSALES_BI_DB_PASSWORD:-}
+    ports:
+      - "127.0.0.1:${SMARTSALES_AIRFLOW_PORT:-8082}:8080"
+    volumes:
+      - airflow-data:/opt/airflow
+      - ./airflow/dags:/opt/smartsales/dags:ro
+      - ./spark:/project:ro
+      - ./data:/data
+    depends_on:
+      connect:
+        condition: service_started
+      bi-postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import json, urllib.request;
+          status = json.load(urllib.request.urlopen('http://localhost:8080/api/v2/monitor/health', timeout=3));
+          assert all(status[component]['status'] == 'healthy' for component in ('metadatabase', 'scheduler', 'dag_processor'))
+      start_period: 30s
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+volumes:
+  kafka-data:
+  bi-data:
+  airflow-data:
+  mlflow-data:
